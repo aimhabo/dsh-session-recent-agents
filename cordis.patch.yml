@@ -1,0 +1,4 @@
+- insert:
+    - id: session-recent-agents
+      name: 'dsh-session-recent-agents'
+      config: {}
