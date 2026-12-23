@@ -30,7 +30,7 @@ window.__ModuleLoader__.load({
     } = require('@deepseek-ai/dsh-client-ui-primitives/client')
     const h = React.createElement
     const NS = 'session-recent-agents'
-    const STORAGE_KEY = 'dsh.session-recent-agents.agents.v1'
+    const STORAGE_KEY = 'dsh.session-recent-agents.agents.v2'
     const RECREATE_COMMAND = '/session-recent-agents-recreate '
 
     const zh = {
@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
       'editor.agent': '智能体：{name}',
       'editor.field': '定义文本',
       'editor.placeholder': '输入这个子智能体的定义文本…',
-      'editor.hint': '确认后保留旧版本，并用修改后的定义创建一个同名的新智能体来替换旧智能体。',
+      'editor.hint': '初始内容来自该子智能体收到的第一条任务消息（已去掉运行时包装）。确认后保留旧版本，并用修改后的定义创建一个同名的新智能体来替换旧智能体。',
       'editor.cancel': '取消',
       'editor.confirm': '确认并重建',
       'editor.saving': '正在创建…',
@@ -56,6 +56,10 @@ window.__ModuleLoader__.load({
       'editor.failed': '创建失败：{message}',
       'editor.unavailable': '命令通道不可用，无法创建新智能体',
       'editor.commandMissing': '重建命令未注册（Host 端插件未重新加载）；请重新加载插件或重启 DSH 后再试',
+      'definition.loading': '正在读取任务消息…',
+      'definition.unavailable': '任务消息未读取',
+      'definition.missing': '未找到该子智能体收到的任务消息',
+      'definition.failed': '读取任务消息失败：{message}',
       'export.button': '导出',
       'import.button': '导入',
       'import.failed': '导入失败：{message}',
@@ -95,7 +99,7 @@ window.__ModuleLoader__.load({
       'editor.agent': 'Agent: {name}',
       'editor.field': 'Definition text',
       'editor.placeholder': 'Type the definition for this subagent…',
-      'editor.hint': 'Confirming keeps the previous versions and creates a fresh same-named subagent from the edited definition to replace the old one.',
+      'editor.hint': 'The initial text comes from the first task message this subagent received (without runtime wrappers). Confirming keeps the previous versions and creates a fresh same-named subagent from the edited definition to replace the old one.',
       'editor.cancel': 'Cancel',
       'editor.confirm': 'Confirm and recreate',
       'editor.saving': 'Creating…',
@@ -103,6 +107,10 @@ window.__ModuleLoader__.load({
       'editor.failed': 'Could not create the subagent: {message}',
       'editor.unavailable': 'The command channel is unavailable; cannot create a subagent',
       'editor.commandMissing': 'The recreate command is not registered (the host plugin did not reload). Reload the plugin or restart DSH and retry',
+      'definition.loading': 'Reading the task message…',
+      'definition.unavailable': 'Task message not loaded',
+      'definition.missing': 'No task message was found for this subagent',
+      'definition.failed': 'Could not read the task message: {message}',
       'export.button': 'Export',
       'import.button': 'Import',
       'import.failed': 'Import failed: {message}',
@@ -167,23 +175,17 @@ window.__ModuleLoader__.load({
       return record
     }
 
-    /** Stored versions, or the initial version derived from the creation label. */
-    function recordVersions(agent, record) {
-      const stored = Array.isArray(record?.versions)
+    /** Stored definition versions only; an unloaded definition has no version yet. */
+    function recordVersions(record) {
+      return Array.isArray(record?.versions)
         ? record.versions.filter(version =>
           version !== null && typeof version === 'object'
           && typeof version.id === 'string' && typeof version.text === 'string')
         : []
-      if (stored.length > 0) return stored
-      return [{
-        id: 'v1',
-        text: typeof agent.title === 'string' ? agent.title : '',
-        createdAt: typeof agent.createdAt === 'number' ? agent.createdAt : 0,
-      }]
     }
 
-    function currentVersionOf(agent, record) {
-      const versions = recordVersions(agent, record)
+    function currentVersionOf(record) {
+      const versions = recordVersions(record)
       const wanted = record?.currentVersion
       return versions.find(version => version.id === wanted) ?? versions[versions.length - 1]
     }
@@ -231,6 +233,48 @@ window.__ModuleLoader__.load({
         : versions[versions.length - 1].id
       const current = versions.find(version => version.id === currentVersion)
       return { title, versions, currentVersion, currentText: current.text }
+    }
+
+    const AGENT_MESSAGE_PREFIX = /^Agent .+? sent a message: /
+    const RESULT_DELIVERY_PREFIX = 'Your final answer is delivered automatically if your '
+
+    /**
+     * Recover the prompt the parent sent from the child's first durable relay
+     * message. The runtime wraps it with the sender prefix and result-delivery
+     * guidance; neither belongs to the editable definition.
+     */
+    function extractTaskDefinition(content) {
+      if (!Array.isArray(content)) return ''
+      const texts = []
+      for (const block of content) {
+        if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+          texts.push(block.text)
+        }
+      }
+      if (texts.length === 0) return ''
+      if (AGENT_MESSAGE_PREFIX.test(texts[0])) {
+        if (/^Agent .+? sent a message: \s*$/.test(texts[0])) texts.shift()
+        else texts[0] = texts[0].replace(AGENT_MESSAGE_PREFIX, '')
+      }
+      if (texts.length > 0 && texts[texts.length - 1].startsWith(RESULT_DELIVERY_PREFIX)) texts.pop()
+      return texts.join('\n\n').trim()
+    }
+
+    /** Find the first parent-to-child task message in one Session event window. */
+    function taskDefinitionFromEntries(entries, parentSessionId) {
+      let fallback
+      for (const entry of entries) {
+        if (entry?.type !== 'event') continue
+        const event = entry.event
+        if (event?.type !== 'user/message') continue
+        const source = event.data?.source
+        if (source?.kind !== 'agent-message') continue
+        const text = extractTaskDefinition(event.data?.content)
+        if (text === '') continue
+        if (source.senderSessionId === parentSessionId) return text
+        if (fallback === undefined) fallback = text
+      }
+      return fallback
     }
 
     let compactFormatter
@@ -414,7 +458,10 @@ window.__ModuleLoader__.load({
      * opens the definition editor, the definition version dropdown beside the
      * agent name, and the same status/lines/facts the panel details showed.
      */
-    function AgentCard({ agent, item, t, store, onRename, onSelectVersion, onOpenEditor, onExport, hidden, onToggleHidden }) {
+    function AgentCard({
+      agent, item, t, store, onRename, onSelectVersion, onOpenEditor, onExport, onLoadDefinition,
+      hidden, onToggleHidden,
+    }) {
       const rootRef = React.useRef(null)
       // The Session panel closes its overlay on any pointerdown outside the
       // panel element; this card renders in the HoverCard portal, so keep
@@ -436,8 +483,34 @@ window.__ModuleLoader__.load({
       React.useEffect(() => { setDraft(title) }, [title])
 
       const editable = agent.mode !== 'external'
-      const versions = recordVersions(agent, record)
-      const current = currentVersionOf(agent, record)
+      const versions = recordVersions(record)
+      const current = currentVersionOf(record)
+      const [definitionLoading, setDefinitionLoading] = React.useState(false)
+      const [definitionError, setDefinitionError] = React.useState(null)
+      React.useEffect(() => {
+        if (!editable || versions.length > 0) {
+          setDefinitionLoading(false)
+          return undefined
+        }
+        let active = true
+        setDefinitionLoading(true)
+        setDefinitionError(null)
+        Promise.resolve(onLoadDefinition(agent)).then((outcome) => {
+          if (!active) return
+          setDefinitionLoading(false)
+          if (outcome === null || typeof outcome !== 'object' || outcome.ok !== true) {
+            const error = outcome?.error
+            setDefinitionError(error === 'message-not-found'
+              ? t('definition.missing')
+              : t('definition.failed', { message: error || '' }))
+          }
+        }).catch((error) => {
+          if (!active) return
+          setDefinitionLoading(false)
+          setDefinitionError(t('definition.failed', { message: error instanceof Error ? error.message : String(error) }))
+        })
+        return () => { active = false }
+      }, [agent.id, editable, versions.length, onLoadDefinition])
       const statusText = details?.statusText ?? (item !== undefined ? statusLabelOf(item.status, t) : t('status.inactive'))
       const nameLine = agent.name === undefined ? undefined : t('detail.name', { name: agent.name })
       const extraLines = (details?.description ?? []).filter(line => line !== nameLine)
@@ -481,39 +554,59 @@ window.__ModuleLoader__.load({
             type: 'button',
             'aria-label': t('editor.open'),
             title: t('editor.open'),
+            disabled: versions.length === 0,
             onClick: (event) => { event.stopPropagation(); onOpenEditor(agent.id) },
             style: {
               display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
               width: '22px', height: '22px', padding: 0, border: 0, borderRadius: '4px',
-              background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer',
+              background: 'transparent', color: 'var(--dsw-alias-label-tertiary)',
+              cursor: versions.length === 0 ? 'default' : 'pointer',
+              opacity: versions.length === 0 ? 0.4 : 1,
             },
           }, h(IconEditOutlineRegular, { size: 14 })),
         )
         : h('div', { style: { fontSize: '14px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, title)
 
-      const versionSelect = h('select', {
-        value: current.id,
-        'aria-label': t('version.aria'),
-        onChange: (event) => { onSelectVersion(agent.id, event.target.value, versions) },
-        style: {
-          marginInlineStart: 'auto', flex: 'none', font: 'inherit', fontSize: '12px', lineHeight: '16px',
-          color: 'var(--dsw-alias-label-secondary)', background: 'transparent',
-          border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '4px', padding: '0 2px',
-        },
-      }, versions.map((version, index) => h('option', { key: version.id, value: version.id }, `v${index + 1}`)))
+      const versionSelect = current === undefined
+        ? null
+        : h('select', {
+          value: current.id,
+          'aria-label': t('version.aria'),
+          onChange: (event) => { onSelectVersion(agent.id, event.target.value, versions) },
+          style: {
+            marginInlineStart: 'auto', flex: 'none', font: 'inherit', fontSize: '12px', lineHeight: '16px',
+            color: 'var(--dsw-alias-label-secondary)', background: 'transparent',
+            border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '4px', padding: '0 2px',
+          },
+        }, versions.map((version, index) => h('option', { key: version.id, value: version.id }, `v${index + 1}`)))
+      const versionControl = editable
+        ? versionSelect ?? h('span', {
+          style: {
+            marginInlineStart: 'auto', flex: 'none', color: 'var(--dsw-alias-label-tertiary)',
+            fontSize: '11px', lineHeight: '16px', whiteSpace: 'nowrap',
+          },
+        }, definitionLoading || definitionError === null ? t('definition.loading') : t('definition.unavailable'))
+        : null
 
       const nameRow = nameLine !== undefined
         ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 } },
           h('span', {
             style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '16px', overflowWrap: 'anywhere' },
           }, nameLine),
-          editable ? versionSelect : null,
+          versionControl,
         )
         : (editable
-          ? h('div', { style: { display: 'flex', alignItems: 'center', minWidth: 0 } }, versionSelect)
+          ? h('div', { style: { display: 'flex', alignItems: 'center', minWidth: 0 } }, versionControl)
           : null)
 
-      const exportRow = editable
+      const definitionErrorRow = definitionError === null
+        ? null
+        : h('div', {
+          role: 'alert',
+          style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px', lineHeight: '16px', overflowWrap: 'anywhere' },
+        }, definitionError)
+
+      const exportRow = editable && current !== undefined
         ? h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
           h(Button, {
             type: 'button', variant: 'outline', size: 'sm',
@@ -544,6 +637,7 @@ window.__ModuleLoader__.load({
           h('span', null, statusText),
         ),
         nameRow,
+        definitionErrorRow,
         exportRow,
         ...extraLines.map((line, index) => h('div', {
           key: `line-${index}`,
@@ -682,6 +776,7 @@ window.__ModuleLoader__.load({
      */
     function RecentAgentsRows({
       sessionId, useSessions, useActivityItems, t, refreshProjections, openSession, dismissOverlay, executeCommand,
+      loadDefinition,
     }) {
       const list = useSessions(state => state)
       const [store, setStore] = React.useState(loadStore)
@@ -703,6 +798,35 @@ window.__ModuleLoader__.load({
           return next
         })
       }, [])
+      const definitionLoads = React.useRef(new Map())
+      const loadAgentDefinition = React.useCallback((agent) => {
+        if (recordVersions(storeRef.current.agents?.[agent.id]).length > 0) return Promise.resolve({ ok: true })
+        const existing = definitionLoads.current.get(agent.id)
+        if (existing !== undefined) return existing
+        const request = (async () => {
+          const result = await loadDefinition(agent.id, agent.parentSessionId)
+          if (result === null || typeof result !== 'object' || result.ok !== true || typeof result.text !== 'string') {
+            return { ok: false, error: result?.error || 'message-not-found' }
+          }
+          updateStore((state) => {
+            const record = ensureRecord(state, agent.id)
+            if (recordVersions(record).length === 0) {
+              record.versions = [{
+                id: 'v1',
+                text: result.text,
+                createdAt: typeof agent.createdAt === 'number' ? agent.createdAt : Date.now(),
+              }]
+              record.currentVersion = 'v1'
+            }
+          })
+          return { ok: true }
+        })().catch((error) => ({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+        definitionLoads.current.set(agent.id, request)
+        void request.finally(() => {
+          if (definitionLoads.current.get(agent.id) === request) definitionLoads.current.delete(agent.id)
+        })
+        return request
+      }, [loadDefinition, updateStore])
 
       const agents = React.useMemo(() => collectRecentAgents(list, sessionId, store), [list, sessionId, store])
       const allAgents = React.useMemo(() => collectRecentAgents(list, sessionId, store, true), [list, sessionId, store])
@@ -794,11 +918,13 @@ window.__ModuleLoader__.load({
       const exportAgent = React.useCallback((agent) => {
         const currentStore = storeRef.current
         const record = currentStore.agents?.[agent.id]
-        const versions = recordVersions(agent, record).map(version => ({
+        const versions = recordVersions(record).map(version => ({
           id: version.id,
           text: version.text,
           ...(typeof version.createdAt === 'number' ? { createdAt: version.createdAt } : {}),
         }))
+        const current = currentVersionOf(record)
+        if (current === undefined) return
         const title = typeof record?.title === 'string' && record.title.length > 0
           ? record.title
           : (agent.title || agent.name || '')
@@ -806,7 +932,7 @@ window.__ModuleLoader__.load({
           format: 'dsh-session-recent-agents/agent-definition',
           version: 1,
           title,
-          currentVersion: currentVersionOf(agent, record).id,
+          currentVersion: current.id,
           versions,
         }
         try {
@@ -874,8 +1000,8 @@ window.__ModuleLoader__.load({
       const applyDefinition = React.useCallback(async (agent, text) => {
         const currentStore = storeRef.current
         const record = currentStore.agents?.[agent.id]
-        const versions = recordVersions(agent, record)
-        const current = currentVersionOf(agent, record)
+        const versions = recordVersions(record)
+        const current = currentVersionOf(record)
         const title = typeof record?.title === 'string' && record.title.length > 0
           ? record.title
           : (agent.title || agent.name || '')
@@ -884,8 +1010,8 @@ window.__ModuleLoader__.load({
         updateStore((state) => {
           const old = ensureRecord(state, agent.id)
           old.versions = versions.map(version => ({ ...version }))
-          old.currentVersion = current.id
-          if (text !== current.text) {
+          old.currentVersion = current?.id
+          if (current === undefined || text !== current.text) {
             old.versions.push({ id: nextVersionId(old.versions), text, createdAt: Date.now() })
             old.currentVersion = old.versions[old.versions.length - 1].id
           }
@@ -1024,6 +1150,7 @@ window.__ModuleLoader__.load({
             onSelectVersion: selectVersion,
             onOpenEditor: (agentId) => { setEditorAgentId(agentId) },
             onExport: exportAgent,
+            onLoadDefinition: loadAgentDefinition,
             hidden: store.agents?.[agent.id]?.hidden === true,
             onToggleHidden: toggleHidden,
           }),
@@ -1034,7 +1161,7 @@ window.__ModuleLoader__.load({
       const editorAgent = editorAgentId === null ? undefined : shownAgents.find(agent => agent.id === editorAgentId)
       const editorText = editorAgent === undefined
         ? ''
-        : (currentVersionOf(editorAgent, store.agents?.[editorAgent.id]).text ?? '')
+        : (currentVersionOf(store.agents?.[editorAgent.id])?.text ?? '')
       const dialog = editorAgent === undefined
         ? null
         : h(DefinitionDialog, {
@@ -1101,6 +1228,20 @@ window.__ModuleLoader__.load({
             })
           },
           openSession: (address) => { ctx.uiWorkspace.openSession(address) },
+          loadDefinition: async (childId, parentSessionId) => {
+            let reference
+            try {
+              reference = ctx.sessions.retain(childId, { source: 'session-recent-agents' })
+              const binding = await reference.ready
+              await binding.session.loadThrough(0)
+              const text = taskDefinitionFromEntries(binding.eventSource.getSnapshot().entries, parentSessionId)
+              return text === undefined ? { ok: false, error: 'message-not-found' } : { ok: true, text }
+            } catch (error) {
+              return { ok: false, error: error instanceof Error ? error.message : String(error) }
+            } finally {
+              reference?.release()
+            }
+          },
           executeCommand: async (sessionId, line) => {
             if (commandsRemote === null) {
               return { ok: false, error: { code: 'unavailable', message: 'commands unavailable' } }
