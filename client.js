@@ -126,6 +126,7 @@ window.__ModuleLoader__.load({
             name,
             description,
             text,
+            running: entry.mode !== 'external' && (timing?.active !== undefined || summary?.running === true),
             openable: entry.mode !== 'external',
           })
 
@@ -345,8 +346,12 @@ window.__ModuleLoader__.load({
         const fixedTime = compactTime(agent.lastAt)
         const label = t('agent.tooltip', { name: agent.text || t('agent.untitled'), time: at })
         const activityItem = activityById.get(agent.id)
+        const working = activityItem === undefined ? agent.running : activityItem.status === 'running'
         const bodyContent = [
-          h('span', { key: 'icon', 'data-row-part': 'icon', 'aria-hidden': 'true' }, h(AgentIcon)),
+          h('span', {
+            key: 'icon', 'data-row-part': 'icon', 'aria-hidden': 'true',
+            'data-session-panel-agent-working': working ? 'true' : undefined,
+          }, working ? h(StateDot, { state: 'ongoing', size: 16 }) : h(AgentIcon)),
           h('span', { key: 'content', 'data-row-part': 'content' }, agent.text || t('agent.untitled')),
         ]
         const body = agent.openable
