@@ -1,8 +1,8 @@
 {
   "name": "dsh-session-recent-agents",
-  "version": "0.1.0",
+  "version": "0.3.3",
   "type": "module",
-  "description": "DeepSeek Harness plugin: show the subagents invoked in a Session in the Environment list, newest call first, with fixed last-called time, rich hover details, collapsing and scrolling.",
+  "description": "DeepSeek Harness plugin: show the subagents invoked in a Session in the Environment list with inline title rename, versioned definition editor, rebuilding a same-named subagent from an edited definition, exporting/importing definitions as JSON, and hiding rows.",
   "license": "MIT",
   "keywords": [
     "dsh",

@@ -5,16 +5,33 @@
  * projections. Each descendant is shown once, ordered by its latest
  * invocation time; completed agents stay in the list, and the rows are
  * clickable for local agents.
+ *
+ * The plugin also owns the per-subagent definition: the hover card title is
+ * an inline text box (Enter confirms the rename, Escape/blur cancels), a
+ * pencil opens the definition editor, and a version dropdown switches which
+ * stored definition version the editor shows. Confirming the editor saves a
+ * new version and asks the host half to create a fresh subagent from that
+ * definition to replace the old one.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-session-recent-agents',
   factory(require) {
     const React = require('react')
+    let createPortal = null
+    try {
+      createPortal = require('react-dom').createPortal
+    } catch {
+      // The shell may not expose react-dom to dynamic plugins; the dialog
+      // then renders in place with a fixed overlay.
+    }
     const {
-      HoverCard, HoverCardGroup, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular, StateDot,
+      HoverCard, HoverCardGroup, StateDot,
+      IconEditOutlineRegular, IconDatabaseOutlineRegular, IconClockOutlineRegular, Button,
     } = require('@deepseek-ai/dsh-client-ui-primitives/client')
     const h = React.createElement
     const NS = 'session-recent-agents'
+    const STORAGE_KEY = 'dsh.session-recent-agents.agents.v1'
+    const RECREATE_COMMAND = '/session-recent-agents-recreate '
 
     const zh = {
       'agent.untitled': '未命名智能体',
@@ -23,6 +40,31 @@ window.__ModuleLoader__.load({
       'section.subagents': '子智能体',
       'detail.countAria': '共 {count} 个子智能体',
       'detail.name': '名称：{name}',
+      'detail.from': '来自：{path}',
+      'title.editAria': '编辑智能体名称',
+      'title.editHint': '回车确认，Esc 或失焦取消',
+      'editor.open': '编辑智能体定义',
+      'editor.heading': '智能体定义',
+      'editor.agent': '智能体：{name}',
+      'editor.field': '定义文本',
+      'editor.placeholder': '输入这个子智能体的定义文本…',
+      'editor.hint': '确认后保留旧版本，并用修改后的定义创建一个同名的新智能体来替换旧智能体。',
+      'editor.cancel': '取消',
+      'editor.confirm': '确认并重建',
+      'editor.saving': '正在创建…',
+      'editor.empty': '定义文本不能为空',
+      'editor.failed': '创建失败：{message}',
+      'editor.unavailable': '命令通道不可用，无法创建新智能体',
+      'editor.commandMissing': '重建命令未注册（Host 端插件未重新加载）；请重新加载插件或重启 DSH 后再试',
+      'export.button': '导出',
+      'import.button': '导入',
+      'import.failed': '导入失败：{message}',
+      'import.invalid': '文件内容不是有效的智能体定义',
+      'hide.button': '隐藏',
+      'unhide.button': '恢复',
+      'hidden.show': '显示已隐藏 {count}',
+      'hidden.hide': '收起已隐藏',
+      'version.aria': '定义版本',
       'status.running': '运行中',
       'status.attention': '需要处理',
       'status.waiting': '等待中',
@@ -45,6 +87,31 @@ window.__ModuleLoader__.load({
       'section.subagents': 'Subagents',
       'detail.countAria': '{count} subagents',
       'detail.name': 'Name: {name}',
+      'detail.from': 'From: {path}',
+      'title.editAria': 'Edit agent title',
+      'title.editHint': 'Enter confirms; Escape or blur cancels',
+      'editor.open': 'Edit agent definition',
+      'editor.heading': 'Agent definition',
+      'editor.agent': 'Agent: {name}',
+      'editor.field': 'Definition text',
+      'editor.placeholder': 'Type the definition for this subagent…',
+      'editor.hint': 'Confirming keeps the previous versions and creates a fresh same-named subagent from the edited definition to replace the old one.',
+      'editor.cancel': 'Cancel',
+      'editor.confirm': 'Confirm and recreate',
+      'editor.saving': 'Creating…',
+      'editor.empty': 'The definition cannot be empty',
+      'editor.failed': 'Could not create the subagent: {message}',
+      'editor.unavailable': 'The command channel is unavailable; cannot create a subagent',
+      'editor.commandMissing': 'The recreate command is not registered (the host plugin did not reload). Reload the plugin or restart DSH and retry',
+      'export.button': 'Export',
+      'import.button': 'Import',
+      'import.failed': 'Import failed: {message}',
+      'import.invalid': 'The file does not contain a valid agent definition',
+      'hide.button': 'Hide',
+      'unhide.button': 'Restore',
+      'hidden.show': 'Show hidden {count}',
+      'hidden.hide': 'Hide hidden',
+      'version.aria': 'Definition version',
       'status.running': 'Running',
       'status.attention': 'Action required',
       'status.waiting': 'Waiting',
@@ -59,6 +126,111 @@ window.__ModuleLoader__.load({
       'detail.duration.minutes': '{minutes}m {seconds}s',
       'detail.duration.hours': '{hours}h {minutes}m',
       'detail.duration.days': '{days}d {hours}h',
+    }
+
+    // ---------------------------------------------------------------------
+    // Definition storage: browser-local records keyed by child Session id.
+    // A record keeps the title override, every definition version, the
+    // selected version, and the replacement created from it.
+    // ---------------------------------------------------------------------
+
+    function loadStore() {
+      try {
+        const raw = window.localStorage.getItem(STORAGE_KEY)
+        if (raw === null) return { agents: {} }
+        const parsed = JSON.parse(raw)
+        if (parsed !== null && typeof parsed === 'object' && parsed.agents !== null && typeof parsed.agents === 'object') {
+          return parsed
+        }
+      } catch {
+        // Unavailable or corrupt browser storage leaves the definitions unset.
+      }
+      return { agents: {} }
+    }
+
+    function saveStore(store) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(store))
+      } catch {
+        // A browser that refuses storage keeps the definitions for this page only.
+      }
+    }
+
+    function ensureRecord(store, agentId) {
+      if (store.agents === null || typeof store.agents !== 'object') store.agents = {}
+      let record = store.agents[agentId]
+      if (record === null || typeof record !== 'object') {
+        record = { versions: [] }
+        store.agents[agentId] = record
+      }
+      if (!Array.isArray(record.versions)) record.versions = []
+      return record
+    }
+
+    /** Stored versions, or the initial version derived from the creation label. */
+    function recordVersions(agent, record) {
+      const stored = Array.isArray(record?.versions)
+        ? record.versions.filter(version =>
+          version !== null && typeof version === 'object'
+          && typeof version.id === 'string' && typeof version.text === 'string')
+        : []
+      if (stored.length > 0) return stored
+      return [{
+        id: 'v1',
+        text: typeof agent.title === 'string' ? agent.title : '',
+        createdAt: typeof agent.createdAt === 'number' ? agent.createdAt : 0,
+      }]
+    }
+
+    function currentVersionOf(agent, record) {
+      const versions = recordVersions(agent, record)
+      const wanted = record?.currentVersion
+      return versions.find(version => version.id === wanted) ?? versions[versions.length - 1]
+    }
+
+    function nextVersionId(versions) {
+      let highest = 0
+      for (const version of versions) {
+        const match = /^v(\d+)$/.exec(version.id)
+        if (match !== null) highest = Math.max(highest, Number(match[1]))
+      }
+      return `v${highest + 1}`
+    }
+
+    function safeFileName(value) {
+      const cleaned = String(value).replace(/[\\/:*?"<>|\r\n]+/g, '_').trim().slice(0, 80)
+      return cleaned.length > 0 ? cleaned : 'agent'
+    }
+
+    /**
+     * Parse one exported definition file: this plugin's own format, or a plain
+     * `{ title, definition }` object. Returns the usable version set and the
+     * text of the selected version, or null for an unrecognized file.
+     */
+    function parseImportedDefinition(data) {
+      if (data === null || typeof data !== 'object' || Array.isArray(data)) return null
+      const versions = []
+      if (Array.isArray(data.versions)) {
+        for (const version of data.versions) {
+          if (version === null || typeof version !== 'object') continue
+          if (typeof version.id !== 'string' || version.id === '' || typeof version.text !== 'string') continue
+          versions.push({
+            id: version.id,
+            text: version.text,
+            ...(typeof version.createdAt === 'number' ? { createdAt: version.createdAt } : {}),
+          })
+        }
+      }
+      if (versions.length === 0 && typeof data.definition === 'string') {
+        versions.push({ id: 'v1', text: data.definition })
+      }
+      if (versions.length === 0) return null
+      const title = typeof data.title === 'string' ? data.title : ''
+      const currentVersion = versions.some(version => version.id === data.currentVersion)
+        ? data.currentVersion
+        : versions[versions.length - 1].id
+      const current = versions.find(version => version.id === currentVersion)
+      return { title, versions, currentVersion, currentText: current.text }
     }
 
     let compactFormatter
@@ -92,10 +264,13 @@ window.__ModuleLoader__.load({
      * Collect every reachable descendant subagent of one Session.
      * The catalog records membership once; the child's timing projection adds
      * later turns so a continuable agent's latest invocation moves forward.
+     * Children replaced through the definition editor stay hidden here; a
+     * child hidden by the user is omitted unless the caller asks for it.
      */
-    function collectRecentAgents(list, rootId) {
+    function collectRecentAgents(list, rootId, store, includeHidden = false) {
       const projections = list?.projectionsBySession ?? {}
       const summaries = list?.byId ?? {}
+      const records = store?.agents ?? {}
       const rows = []
       const visited = new Set([rootId])
 
@@ -105,6 +280,11 @@ window.__ModuleLoader__.load({
         for (const entry of entries) {
           if (visited.has(entry.id)) continue
           visited.add(entry.id)
+          const record = records[entry.id]
+          if (record !== null && typeof record === 'object'
+            && typeof record.replacedBy === 'string' && record.replacedBy.length > 0) continue
+          if (!includeHidden && record !== null && typeof record === 'object'
+            && record.hidden === true) continue
           const summary = summaries[entry.id]
           const timing = entry.mode === 'external' ? undefined : summary?.projectionValues?.subagentTiming
           const createdAt = typeof entry.createdAt === 'number' ? entry.createdAt : 0
@@ -113,7 +293,11 @@ window.__ModuleLoader__.load({
           if (typeof timing?.lastTurnEndedAt === 'number') lastAt = Math.max(lastAt, timing.lastTurnEndedAt)
 
           const name = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : undefined
-          const description = (typeof entry.label === 'string' && entry.label.length > 0 ? entry.label : summary?.title) || undefined
+          const storedTitle = record !== null && typeof record === 'object'
+            && typeof record.title === 'string' && record.title.length > 0 ? record.title : undefined
+          const description = storedTitle
+            || (typeof entry.label === 'string' && entry.label.length > 0 ? entry.label : summary?.title)
+            || undefined
           const text = name && description && name !== description
             ? `${name} · ${description}`
             : name || description || ''
@@ -124,6 +308,7 @@ window.__ModuleLoader__.load({
             createdAt,
             lastAt,
             name,
+            title: description,
             description,
             text,
             running: entry.mode !== 'external' && (timing?.active !== undefined || summary?.running === true),
@@ -224,14 +409,38 @@ window.__ModuleLoader__.load({
       return t('detail.duration.seconds', { seconds })
     }
 
-    /** Build the same hover summary the removed subagent activity row showed. */
-    function hoverDetailsFor(agent, item, t) {
+    /**
+     * The hover card of one subagent: inline-editable title, the pencil that
+     * opens the definition editor, the definition version dropdown beside the
+     * agent name, and the same status/lines/facts the panel details showed.
+     */
+    function AgentCard({ agent, item, t, store, onRename, onSelectVersion, onOpenEditor, onExport, hidden, onToggleHidden }) {
+      const rootRef = React.useRef(null)
+      // The Session panel closes its overlay on any pointerdown outside the
+      // panel element; this card renders in the HoverCard portal, so keep
+      // presses inside it from reaching that document listener.
+      React.useEffect(() => {
+        const element = rootRef.current
+        if (element === null || element === undefined) return undefined
+        const stop = (event) => { event.stopPropagation() }
+        element.addEventListener('pointerdown', stop)
+        return () => { element.removeEventListener('pointerdown', stop) }
+      }, [])
       const details = item?.details
-      const title = item === undefined
-        ? (agent.description || agent.name || t('agent.untitled'))
-        : details?.title === null ? undefined : (details?.title ?? item.text)
-      const lines = details?.description
-        ?? (agent.name && agent.name !== agent.description ? [t('detail.name', { name: agent.name })] : undefined)
+      const record = store.agents?.[agent.id]
+      const baseTitle = (typeof agent.title === 'string' && agent.title.length > 0 ? agent.title : undefined)
+        ?? agent.name
+        ?? t('agent.untitled')
+      const title = typeof record?.title === 'string' && record.title.length > 0 ? record.title : baseTitle
+      const [draft, setDraft] = React.useState(title)
+      React.useEffect(() => { setDraft(title) }, [title])
+
+      const editable = agent.mode !== 'external'
+      const versions = recordVersions(agent, record)
+      const current = currentVersionOf(agent, record)
+      const statusText = details?.statusText ?? (item !== undefined ? statusLabelOf(item.status, t) : t('status.inactive'))
+      const nameLine = agent.name === undefined ? undefined : t('detail.name', { name: agent.name })
+      const extraLines = (details?.description ?? []).filter(line => line !== nameLine)
       const facts = []
       if (details?.usage?.tokens !== undefined) {
         facts.push({ kind: 'tokens', label: formatTokens(details.usage.tokens, t) })
@@ -239,14 +448,231 @@ window.__ModuleLoader__.load({
       if (item !== undefined && !ACTIVE_STATUS.has(item.status) && details?.usage?.durationMs !== undefined) {
         facts.push({ kind: 'duration', label: formatDuration(details.usage.durationMs, t) })
       }
-      const result = { title }
-      if (item !== undefined) {
-        result.status = { label: details?.statusText ?? statusLabelOf(item.status, t) }
-        result.statusIcon = statusIconFor(item.status)
+
+      const titleRow = editable
+        ? h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '4px', minWidth: 0 } },
+          h('input', {
+            type: 'text',
+            value: draft,
+            'aria-label': t('title.editAria'),
+            title: t('title.editHint'),
+            placeholder: t('agent.untitled'),
+            onChange: (event) => { setDraft(event.target.value) },
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                const next = draft.trim()
+                if (next !== '' && next !== title) onRename(agent.id, next)
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                setDraft(title)
+                event.currentTarget.blur()
+              }
+            },
+            onBlur: () => { setDraft(title) },
+            style: {
+              flex: 1, minWidth: 0, boxSizing: 'border-box', margin: '-2px -4px', padding: '1px 3px',
+              border: '1px solid transparent', borderRadius: '4px', background: 'transparent',
+              color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: '14px', lineHeight: '20px',
+              textAlign: 'start', outline: 'none',
+            },
+          }),
+          h('button', {
+            type: 'button',
+            'aria-label': t('editor.open'),
+            title: t('editor.open'),
+            onClick: (event) => { event.stopPropagation(); onOpenEditor(agent.id) },
+            style: {
+              display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
+              width: '22px', height: '22px', padding: 0, border: 0, borderRadius: '4px',
+              background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer',
+            },
+          }, h(IconEditOutlineRegular, { size: 14 })),
+        )
+        : h('div', { style: { fontSize: '14px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, title)
+
+      const versionSelect = h('select', {
+        value: current.id,
+        'aria-label': t('version.aria'),
+        onChange: (event) => { onSelectVersion(agent.id, event.target.value, versions) },
+        style: {
+          marginInlineStart: 'auto', flex: 'none', font: 'inherit', fontSize: '12px', lineHeight: '16px',
+          color: 'var(--dsw-alias-label-secondary)', background: 'transparent',
+          border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '4px', padding: '0 2px',
+        },
+      }, versions.map((version, index) => h('option', { key: version.id, value: version.id }, `v${index + 1}`)))
+
+      const nameRow = nameLine !== undefined
+        ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 } },
+          h('span', {
+            style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '16px', overflowWrap: 'anywhere' },
+          }, nameLine),
+          editable ? versionSelect : null,
+        )
+        : (editable
+          ? h('div', { style: { display: 'flex', alignItems: 'center', minWidth: 0 } }, versionSelect)
+          : null)
+
+      const exportRow = editable
+        ? h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+          h(Button, {
+            type: 'button', variant: 'outline', size: 'sm',
+            onClick: () => { onExport(agent) },
+          }, t('export.button')))
+        : null
+
+      return h('div', {
+        ref: rootRef,
+        style: {
+          display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0,
+          userSelect: 'text', WebkitUserSelect: 'text',
+        },
+      },
+        titleRow,
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap',
+            color: 'var(--dsw-alias-label-tertiary)', fontSize: '12px', lineHeight: '20px',
+          },
+        },
+          item !== undefined
+            ? h('span', {
+              style: { display: 'inline-flex', flex: 'none', alignItems: 'center', justifyContent: 'center', width: '14px', height: '14px' },
+              'aria-hidden': 'true',
+            }, statusIconFor(item.status))
+            : null,
+          h('span', null, statusText),
+        ),
+        nameRow,
+        exportRow,
+        ...extraLines.map((line, index) => h('div', {
+          key: `line-${index}`,
+          style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '16px', overflowWrap: 'anywhere' },
+        }, line)),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 } },
+          facts.length > 0
+            ? h('div', {
+              style: {
+                display: 'flex', flexWrap: 'wrap', gap: '0 12px', color: 'var(--dsw-alias-label-tertiary)',
+                fontSize: '12px', lineHeight: '20px', fontVariantNumeric: 'tabular-nums',
+              },
+            }, facts.map(fact => h('span', {
+              key: fact.kind,
+              style: { display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' },
+            },
+              h('span', { style: { display: 'inline-flex', flex: 'none' }, 'aria-hidden': 'true' },
+                fact.kind === 'tokens' ? h(IconDatabaseOutlineRegular, { size: 14 }) : h(IconClockOutlineRegular, { size: 14 })),
+              fact.label)))
+            : h('div', { style: { flex: 1 } }),
+          editable
+            ? h('button', {
+              type: 'button',
+              'aria-label': hidden ? t('unhide.button') : t('hide.button'),
+              onClick: () => { onToggleHidden(agent) },
+              style: {
+                flex: 'none', minHeight: '22px', padding: '0 8px',
+                border: '1px solid var(--dsw-alias-state-error-primary)', borderRadius: '6px',
+                background: 'transparent', color: 'var(--dsw-alias-state-error-primary)',
+                font: 'var(--dsw-font-xxs-12)', fontWeight: 500, cursor: 'pointer',
+              },
+            }, hidden ? t('unhide.button') : t('hide.button'))
+            : null,
+        ),
+      )
+    }
+
+    /**
+     * The definition editor: explicit confirm and cancel buttons, never
+     * auto-submitting. Confirming calls `onApply`; a rejection keeps the
+     * dialog open with its diagnostic.
+     */
+    function DefinitionDialog({ agent, t, initialText, onCancel, onApply }) {
+      const [text, setText] = React.useState(initialText)
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState(null)
+      const textareaRef = React.useRef(null)
+      const overlayRef = React.useRef(null)
+      React.useEffect(() => { textareaRef.current?.focus?.() }, [])
+      // The dialog lives in a document portal; keep its presses from closing
+      // the Session panel overlay that hosts the row this dialog came from.
+      React.useEffect(() => {
+        const element = overlayRef.current
+        if (element === null || element === undefined) return undefined
+        const stop = (event) => { event.stopPropagation() }
+        element.addEventListener('pointerdown', stop)
+        return () => { element.removeEventListener('pointerdown', stop) }
+      }, [])
+
+      const submit = async () => {
+        if (busy) return
+        if (text.trim() === '') { setError(t('editor.empty')); return }
+        setBusy(true)
+        setError(null)
+        try {
+          const outcome = await onApply(text)
+          setBusy(false)
+          if (!outcome.ok) setError(t('editor.failed', { message: outcome.error || '' }))
+        } catch (failure) {
+          setBusy(false)
+          setError(t('editor.failed', { message: failure?.message || String(failure) }))
+        }
       }
-      if (lines !== undefined && lines.length > 0) result.lines = lines
-      if (facts.length > 0) result.facts = facts
-      return result
+
+      const overlay = h('div', {
+        ref: overlayRef,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': t('editor.heading'),
+        onKeyDown: (event) => {
+          if (event.key === 'Escape' && !busy) {
+            event.preventDefault()
+            event.stopPropagation()
+            onCancel()
+          }
+        },
+        style: {
+          position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center',
+          padding: '16px', background: 'rgba(0, 0, 0, 0.35)',
+        },
+      },
+        h('div', {
+          style: {
+            width: 'min(560px, 100%)', maxHeight: '80vh', display: 'flex', flexDirection: 'column', gap: '10px',
+            padding: '16px', borderRadius: '10px', background: 'var(--dsw-alias-bg-layer-1)',
+            color: 'var(--dsw-alias-label-primary)', boxShadow: '0 12px 40px rgba(0, 0, 0, 0.35)',
+          },
+        },
+          h('div', { style: { fontSize: '15px', fontWeight: 600 } }, t('editor.heading')),
+          h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } },
+            t('editor.agent', { name: agent.title || agent.name || '' })),
+          h('textarea', {
+            ref: textareaRef,
+            value: text,
+            onChange: (event) => { setText(event.target.value) },
+            'aria-label': t('editor.field'),
+            placeholder: t('editor.placeholder'),
+            spellCheck: false,
+            disabled: busy,
+            style: {
+              width: '100%', boxSizing: 'border-box', minHeight: '200px', resize: 'vertical',
+              padding: '8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)',
+              background: 'transparent', color: 'inherit', font: 'inherit', fontSize: '13px', lineHeight: '18px',
+            },
+          }),
+          h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)' } }, t('editor.hint')),
+          error !== null
+            ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' } }, error)
+            : null,
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            h(Button, { type: 'button', variant: 'ghost', size: 'sm', disabled: busy, onClick: onCancel }, t('editor.cancel')),
+            h(Button, { type: 'button', variant: 'primary', size: 'sm', disabled: busy, onClick: submit },
+              busy ? t('editor.saving') : t('editor.confirm')),
+          ),
+        ),
+      )
+      return typeof document !== 'undefined' && createPortal !== null
+        ? createPortal(overlay, document.body)
+        : overlay
     }
 
     /**
@@ -255,18 +681,45 @@ window.__ModuleLoader__.load({
      * stay identical to the built-in working-folder row.
      */
     function RecentAgentsRows({
-      sessionId, useSessions, useActivityItems, t, refreshProjections, openSession, dismissOverlay, renderFactorySlot,
+      sessionId, useSessions, useActivityItems, t, refreshProjections, openSession, dismissOverlay, executeCommand,
     }) {
       const list = useSessions(state => state)
-      const agents = React.useMemo(() => collectRecentAgents(list, sessionId), [list, sessionId])
+      const [store, setStore] = React.useState(loadStore)
+      const storeRef = React.useRef(store)
+      storeRef.current = store
+
+      const updateStore = React.useCallback((mutate) => {
+        setStore((previous) => {
+          let next
+          try {
+            next = JSON.parse(JSON.stringify(previous))
+          } catch {
+            next = { agents: {} }
+          }
+          if (next === null || typeof next !== 'object') next = { agents: {} }
+          if (next.agents === null || typeof next.agents !== 'object') next.agents = {}
+          mutate(next)
+          saveStore(next)
+          return next
+        })
+      }, [])
+
+      const agents = React.useMemo(() => collectRecentAgents(list, sessionId, store), [list, sessionId, store])
+      const allAgents = React.useMemo(() => collectRecentAgents(list, sessionId, store, true), [list, sessionId, store])
       const activityItems = useActivityItems(bySession => bySession.get(sessionId)?.get('subagents'))
       const activityById = React.useMemo(
         () => new Map((activityItems ?? []).map(item => [item.id, item])),
         [activityItems],
       )
       const requested = React.useRef(new Set())
-      const [collapsed, setCollapsed] = React.useState(false)
+      const [editorAgentId, setEditorAgentId] = React.useState(null)
+      const importInputRef = React.useRef(null)
+      const [importing, setImporting] = React.useState(false)
+      const [importError, setImportError] = React.useState(null)
+      const [showHidden, setShowHidden] = React.useState(false)
       const listId = `session-recent-agents-${React.useId()}`
+      const shownAgents = showHidden ? allAgents : agents
+      const hiddenCount = allAgents.length - agents.length
 
       // The current Session's projections are usually already loaded. Ask for
       // each newly discovered local child once so deeper catalogs can surface.
@@ -278,9 +731,176 @@ window.__ModuleLoader__.load({
           refreshProjections(id)
         }
       }, [sessionId, agents, refreshProjections])
-      React.useEffect(() => { setCollapsed(false) }, [sessionId])
+      React.useEffect(() => {
+        if (editorAgentId !== null && !shownAgents.some(agent => agent.id === editorAgentId)) setEditorAgentId(null)
+      }, [shownAgents, editorAgentId])
 
-      if (agents.length === 0) return null
+      const renameAgent = React.useCallback((agentId, title) => {
+        updateStore((state) => {
+          const record = ensureRecord(state, agentId)
+          record.title = title
+        })
+      }, [updateStore])
+
+      const selectVersion = React.useCallback((agentId, versionId, versions) => {
+        updateStore((state) => {
+          const record = ensureRecord(state, agentId)
+          if (!Array.isArray(record.versions) || record.versions.length === 0) {
+            record.versions = versions.map(version => ({ ...version }))
+          }
+          if (!record.versions.some(version => version.id === versionId)) return
+          record.currentVersion = versionId
+        })
+      }, [updateStore])
+
+      const toggleHidden = React.useCallback((agent) => {
+        updateStore((state) => {
+          const record = ensureRecord(state, agent.id)
+          if (record.hidden === true) delete record.hidden
+          else record.hidden = true
+        })
+      }, [updateStore])
+
+      const runRecreate = React.useCallback(async (parentSessionId, label, prompt) => {
+        if (typeof executeCommand !== 'function') return { ok: false, error: t('editor.unavailable') }
+        const result = await executeCommand(sessionId, `${RECREATE_COMMAND}${JSON.stringify({
+          parentSessionId,
+          label,
+          prompt,
+          provider: 'spawn',
+        })}`)
+        if (result === null || typeof result !== 'object' || !result.ok) {
+          const error = result?.error
+          return { ok: false, error: error ? `${error.code}: ${error.message}` : 'unknown error' }
+        }
+        const value = result.value
+        if (value === undefined) return { ok: false, error: t('editor.commandMissing') }
+        const outcome = value.result
+        if (outcome === undefined || outcome === null || outcome.kind !== 'success') {
+          return { ok: false, error: outcome?.text || 'error' }
+        }
+        let created
+        try {
+          created = JSON.parse(outcome.text || '{}')
+        } catch {
+          return { ok: false, error: 'invalid command result' }
+        }
+        if (typeof created.childId !== 'string' || created.childId === '') {
+          return { ok: false, error: 'invalid command result' }
+        }
+        return { ok: true, childId: created.childId }
+      }, [executeCommand, sessionId, t])
+
+      const exportAgent = React.useCallback((agent) => {
+        const currentStore = storeRef.current
+        const record = currentStore.agents?.[agent.id]
+        const versions = recordVersions(agent, record).map(version => ({
+          id: version.id,
+          text: version.text,
+          ...(typeof version.createdAt === 'number' ? { createdAt: version.createdAt } : {}),
+        }))
+        const title = typeof record?.title === 'string' && record.title.length > 0
+          ? record.title
+          : (agent.title || agent.name || '')
+        const payload = {
+          format: 'dsh-session-recent-agents/agent-definition',
+          version: 1,
+          title,
+          currentVersion: currentVersionOf(agent, record).id,
+          versions,
+        }
+        try {
+          const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+          const url = URL.createObjectURL(blob)
+          const link = document.createElement('a')
+          link.href = url
+          link.download = `${safeFileName(title || agent.name || 'agent')}.json`
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 1000)
+        } catch (error) {
+          console.warn('session-recent-agents: export failed', error)
+        }
+      }, [])
+
+      const openImport = React.useCallback(() => {
+        setImportError(null)
+        const input = importInputRef.current
+        if (input !== null && input !== undefined) input.click()
+      }, [])
+
+      const importFile = React.useCallback(async (event) => {
+        const input = event.target
+        const file = input.files && input.files[0]
+        if (file === undefined || file === null) return
+        setImporting(true)
+        try {
+          let data
+          try {
+            data = JSON.parse(await file.text())
+          } catch {
+            setImportError(t('import.invalid'))
+            return
+          }
+          const definition = parseImportedDefinition(data)
+          if (definition === null) {
+            setImportError(t('import.invalid'))
+            return
+          }
+          const outcome = await runRecreate(sessionId, definition.title, definition.currentText)
+          if (!outcome.ok) {
+            setImportError(t('import.failed', { message: outcome.error || '' }))
+            return
+          }
+          updateStore((state) => {
+            state.agents[outcome.childId] = {
+              ...(definition.title !== '' ? { title: definition.title } : {}),
+              versions: definition.versions.map(version => ({ ...version })),
+              currentVersion: definition.currentVersion,
+              parentSessionId: sessionId,
+            }
+          })
+          setImportError(null)
+          refreshProjections(sessionId)
+        } catch (error) {
+          setImportError(t('import.failed', { message: error instanceof Error ? error.message : String(error) }))
+        } finally {
+          setImporting(false)
+          input.value = ''
+        }
+      }, [refreshProjections, runRecreate, sessionId, t, updateStore])
+
+      const applyDefinition = React.useCallback(async (agent, text) => {
+        const currentStore = storeRef.current
+        const record = currentStore.agents?.[agent.id]
+        const versions = recordVersions(agent, record)
+        const current = currentVersionOf(agent, record)
+        const title = typeof record?.title === 'string' && record.title.length > 0
+          ? record.title
+          : (agent.title || agent.name || '')
+        const outcome = await runRecreate(agent.parentSessionId, title, text)
+        if (!outcome.ok) return { ok: false, error: outcome.error }
+        updateStore((state) => {
+          const old = ensureRecord(state, agent.id)
+          old.versions = versions.map(version => ({ ...version }))
+          old.currentVersion = current.id
+          if (text !== current.text) {
+            old.versions.push({ id: nextVersionId(old.versions), text, createdAt: Date.now() })
+            old.currentVersion = old.versions[old.versions.length - 1].id
+          }
+          old.replacedBy = outcome.childId
+          state.agents[outcome.childId] = {
+            ...(typeof old.title === 'string' && old.title.length > 0 ? { title: old.title } : {}),
+            versions: old.versions.map(version => ({ ...version })),
+            currentVersion: old.currentVersion,
+            parentSessionId: agent.parentSessionId,
+          }
+        })
+        setEditorAgentId(null)
+        refreshProjections(agent.parentSessionId)
+        return { ok: true }
+      }, [refreshProjections, runRecreate, updateStore])
 
       const divider = h('div', {
         key: 'subagent-divider',
@@ -298,28 +918,20 @@ window.__ModuleLoader__.load({
         'aria-level': 3,
         'data-session-panel-subgroup': 'subagents',
         style: {
-          display: 'flex', alignItems: 'center',
+          display: 'flex', alignItems: 'center', gap: '6px',
           minHeight: '24px', padding: '8px 6px 0',
         },
       },
-        h('button', {
-          type: 'button',
-          'aria-expanded': !collapsed,
-          'aria-controls': listId,
-          'data-session-panel-subgroup-toggle': 'subagents',
-          onClick: () => { setCollapsed(value => !value) },
+        h('span', {
           style: {
-            display: 'flex', flex: 1, alignItems: 'center', gap: '6px',
-            minWidth: 0, minHeight: '24px', margin: 0, padding: 0, border: 0,
-            background: 'transparent', color: 'var(--dsw-alias-label-secondary)',
+            display: 'flex', flex: 1, alignItems: 'center', gap: '6px', minWidth: 0,
+            color: 'var(--dsw-alias-label-secondary)',
             font: 'var(--dsw-font-xxs-12)', fontWeight: 500,
-            textAlign: 'start', cursor: 'pointer',
           },
         },
-          h(collapsed ? IconChevronRightOutlineRegular : IconChevronDownOutlineRegular, { size: 14 }),
           h('span', { style: { whiteSpace: 'nowrap' } }, t('section.subagents')),
           h('span', {
-            'aria-label': t('detail.countAria', { count: agents.length }),
+            'aria-label': t('detail.countAria', { count: shownAgents.length }),
             style: {
               display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
               boxSizing: 'border-box', minWidth: '16px', height: '16px', padding: '0 5px',
@@ -327,13 +939,35 @@ window.__ModuleLoader__.load({
               background: 'var(--dsw-alias-interactive-bg-hover)',
               color: 'var(--dsw-alias-label-secondary)',
             },
-          }, h('span', { 'aria-hidden': 'true' }, String(agents.length))),
+          }, h('span', { 'aria-hidden': 'true' }, String(shownAgents.length))),
         ),
+        hiddenCount > 0
+          ? h('button', {
+            type: 'button',
+            onClick: () => { setShowHidden(value => !value) },
+            style: {
+              flex: 'none', minHeight: '22px', padding: '0 6px', border: 0, borderRadius: '4px',
+              background: 'transparent', color: 'var(--dsw-alias-label-tertiary)',
+              font: 'var(--dsw-font-xxs-12)', cursor: 'pointer', whiteSpace: 'nowrap',
+            },
+          }, showHidden ? t('hidden.hide') : t('hidden.show', { count: hiddenCount }))
+          : null,
+        h('button', {
+          type: 'button',
+          disabled: importing,
+          onClick: openImport,
+          'aria-label': t('import.button'),
+          style: {
+            flex: 'none', minHeight: '22px', padding: '0 8px',
+            border: '1px solid var(--dsw-alias-border-l3)', borderRadius: '6px',
+            background: 'transparent', color: 'var(--dsw-alias-label-secondary)',
+            font: 'var(--dsw-font-xxs-12)', fontWeight: 500, cursor: 'pointer',
+          },
+        }, t('import.button')),
       )
       const rows = h('div', {
         key: 'subagent-list',
         id: listId,
-        hidden: collapsed,
         'data-session-panel-subgroup-list': 'subagents',
         style: {
           maxHeight: 'min(448px, 50vh)',
@@ -341,7 +975,7 @@ window.__ModuleLoader__.load({
           overflowY: 'auto',
           overscrollBehavior: 'contain',
         },
-      }, h(HoverCardGroup, null, agents.map((agent) => {
+      }, h(HoverCardGroup, null, shownAgents.map((agent) => {
         const at = absoluteTime(agent.lastAt)
         const fixedTime = compactTime(agent.lastAt)
         const label = t('agent.tooltip', { name: agent.text || t('agent.untitled'), time: at })
@@ -381,14 +1015,60 @@ window.__ModuleLoader__.load({
           side: 'start',
           gap: 16,
           surface: 'theme',
-          content: renderFactorySlot(
-            'conversation.session.panel.details',
-            hoverDetailsFor(agent, activityItem, t),
-          ),
+          content: h(AgentCard, {
+            agent,
+            item: activityItem,
+            t,
+            store,
+            onRename: renameAgent,
+            onSelectVersion: selectVersion,
+            onOpenEditor: (agentId) => { setEditorAgentId(agentId) },
+            onExport: exportAgent,
+            hidden: store.agents?.[agent.id]?.hidden === true,
+            onToggleHidden: toggleHidden,
+          }),
           anchor: rowLine,
         })
       })))
-      return h(React.Fragment, null, divider, heading, rows)
+
+      const editorAgent = editorAgentId === null ? undefined : shownAgents.find(agent => agent.id === editorAgentId)
+      const editorText = editorAgent === undefined
+        ? ''
+        : (currentVersionOf(editorAgent, store.agents?.[editorAgent.id]).text ?? '')
+      const dialog = editorAgent === undefined
+        ? null
+        : h(DefinitionDialog, {
+          key: editorAgent.id,
+          agent: editorAgent,
+          t,
+          initialText: editorText,
+          onCancel: () => { setEditorAgentId(null) },
+          onApply: (text) => applyDefinition(editorAgent, text),
+        })
+
+      return h(React.Fragment, null,
+        divider,
+        heading,
+        importError !== null
+          ? h('div', {
+            role: 'alert',
+            style: {
+              padding: '0 6px 4px', fontSize: '12px', lineHeight: '16px',
+              color: 'var(--dsw-alias-state-error-primary)',
+            },
+          }, importError)
+          : null,
+        rows,
+        h('input', {
+          key: 'subagent-import-input',
+          type: 'file',
+          accept: '.json,application/json',
+          ref: importInputRef,
+          style: { display: 'none' },
+          onChange: importFile,
+        }),
+        dialog,
+      )
     }
 
     /**
@@ -407,6 +1087,12 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'session-recent-agents: locale')
         const t = ctx.locale.bind(NS)
+        let commandsRemote = null
+        // Optional: a profile without the commands Remote still shows the list
+        // and keeps definitions; only recreating a subagent needs it.
+        ctx.inject(['remote', 'remote.commands'], (scope) => {
+          commandsRemote = scope.remote.commands
+        })
         const face = {
           hooks: { activityItems: ctx.sessionPanelActivities.items },
           refreshProjections: (sessionId) => {
@@ -415,6 +1101,16 @@ window.__ModuleLoader__.load({
             })
           },
           openSession: (address) => { ctx.uiWorkspace.openSession(address) },
+          executeCommand: async (sessionId, line) => {
+            if (commandsRemote === null) {
+              return { ok: false, error: { code: 'unavailable', message: 'commands unavailable' } }
+            }
+            try {
+              return await commandsRemote.execute(sessionId, line, [])
+            } catch (error) {
+              return { ok: false, error: { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
+            }
+          },
         }
         ctx.slots.inject('conversation.session.panel.environment.row', () => ctx.slots.register({
           name: 'conversation.session.panel.environment.row',
